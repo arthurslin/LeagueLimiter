@@ -1,17 +1,20 @@
 """
-League Limiter - caps how many League of Legends games you play per day.
+League Limiter - "take a break, then play N games" for League of Legends.
 
-* When the League client opens and you haven't picked a limit for today,
-  it asks how many games you want to play.
-* A small always-on-top counter shows how many games you have left while
-  the client is open (hidden while you're in a match).
+* When the League client opens and you have no active plan, it asks for one:
+  e.g. "break for 2 hours, then play 3 games".
+* During the break, the client is closed whenever it's opened.
+* After the break, a small always-on-top counter shows how many games you
+  have left (hidden while you're in a match).
 * A game counts when it actually starts (unique game ID from the client's
   local API), so reconnects and champ-select dodges don't count.
-* When you're out of games, the client is closed - but NEVER during champ
-  select or a match, so you never get a dodge or leaver penalty.
+* When the games are used up, the client is closed; next time you open it
+  you plan your next break. The client is NEVER closed during champ select
+  or a match, so you never get a dodge or leaver penalty.
+* Plans survive restarts (the unlock time is saved as a clock time).
 
 Standard library only. Run with pythonw.exe so no console window appears.
-Right-click the counter to lower today's limit.
+Right-click the counter to play fewer games or extend a break.
 """
 
 import base64
@@ -29,7 +32,7 @@ import tkinter as tk
 import urllib.error
 import urllib.request
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 FROZEN = getattr(sys, "frozen", False)  # running as the packaged LeagueLimiter.exe
 # Folder holding config.json (next to the .exe when packaged, else next to this script)
@@ -42,19 +45,22 @@ DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", APP_DIR), "LeagueLimiter"
 if DEMO:
     DATA_DIR = os.path.join(DATA_DIR, "demo")
 os.makedirs(DATA_DIR, exist_ok=True)
-STATE_FILE = os.path.join(DATA_DIR, "state.json")
+STATE_FILE = os.path.join(DATA_DIR, "plan.json")
 UI_FILE = os.path.join(DATA_DIR, "ui.json")
 LOG_FILE = os.path.join(DATA_DIR, "limiter.log")
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
 
 DEFAULT_CONFIG = {
-    "reset_hour": 4,               # the "day" starts at 4 AM
-    "default_games": 1,            # used if you close the prompt without choosing
+    "default_break_minutes": 120,  # pre-selected break length in the prompt
+    "min_break_minutes": 60,       # shortest break you're allowed to pick
+    "max_break_hours": 24,
+    "break_step_minutes": 30,      # how much the -/+ buttons change the break
+    "default_games": 3,            # pre-selected number of games
     "max_games_choice": 10,
-    "allow_raising_limit": False,  # once set, today's limit can only go down
     "count_custom_games": False,
     "count_practice_tool": False,
-    "close_delay_seconds": 15,     # time to look at post-game stats before closing
+    "close_delay_seconds": 15,     # after your last game: time to look at stats
+    "break_close_seconds": 10,     # client opened during a break: time before it closes
     "league_dir": r"C:\Riot Games\League of Legends",
 }
 
@@ -210,51 +216,104 @@ def lcu_get(creds, path):
 
 
 # --------------------------------------------------------------------------
-# Daily state
+# Plan state: "break until <unlock_at>, then play <games> games"
 # --------------------------------------------------------------------------
-def day_key(cfg):
-    now = datetime.datetime.now() - datetime.timedelta(hours=cfg["reset_hour"])
-    return now.date().isoformat()
+NONE, BREAK, PLAY, DONE = "none", "break", "play", "done"
+
+
+def plan_status(snap, now=None):
+    """(status, seconds_left_in_break, games_left) for a State snapshot."""
+    now = time.time() if now is None else now
+    plan = snap["plan"]
+    if not plan:
+        return NONE, 0, 0
+    if now < plan["unlock_at"]:
+        return BREAK, plan["unlock_at"] - now, plan["games"]
+    left = plan["games"] - len(snap["games"])
+    return (PLAY, 0, left) if left > 0 else (DONE, 0, 0)
+
+
+def fmt_duration(seconds):
+    seconds = max(0, int(seconds + 0.999))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h {m:02d}m"
+    if m:
+        return f"{m}m" if m >= 10 else f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def fmt_clock(ts):
+    return datetime.datetime.fromtimestamp(ts).strftime("%I:%M %p").lstrip("0")
 
 
 class State:
     def __init__(self, cfg):
         self.cfg = cfg
         self.lock = threading.Lock()
-        self.data = load_json(STATE_FILE, {})
-        self._roll()
-
-    def _roll(self):
-        today = day_key(self.cfg)
-        if self.data.get("day") != today:
-            self.data = {"day": today, "limit": None, "games": []}
-            self._save()
+        data = load_json(STATE_FILE, {})
+        if not isinstance(data, dict) or "plan" not in data:
+            data = {"plan": None, "games": []}
+        self.data = data
 
     def _save(self):
         save_json(STATE_FILE, self.data)
 
     def snapshot(self):
         with self.lock:
-            self._roll()
-            return dict(self.data, games=list(self.data["games"]))
+            plan = self.data["plan"]
+            return {"plan": dict(plan) if plan else None, "games": list(self.data["games"])}
 
-    def set_limit(self, n):
+    def start_plan(self, break_minutes, games, now=None):
+        now = time.time() if now is None else now
         with self.lock:
-            self._roll()
-            self.data["limit"] = int(n)
+            self.data = {"plan": {"break_minutes": int(break_minutes), "games": int(games),
+                                  "set_at": now, "unlock_at": now + int(break_minutes) * 60},
+                         "games": []}
             self._save()
-            log(f"limit set to {n}")
+        log(f"plan: break {break_minutes} min (until {fmt_clock(now + break_minutes * 60)}), "
+            f"then {games} game(s)")
 
-    def add_game(self, game_id, desc):
+    def lower_games(self, games):
+        """Only ever makes the plan stricter."""
         with self.lock:
-            self._roll()
-            if game_id in self.data["games"]:
+            plan = self.data["plan"]
+            if not plan:
+                return
+            games = max(int(games), len(self.data["games"]))
+            if games < plan["games"]:
+                plan["games"] = games
+                self._save()
+                log(f"plan lowered to {games} game(s)")
+
+    def extend_break(self, minutes):
+        with self.lock:
+            plan = self.data["plan"]
+            if not plan or minutes <= 0:
+                return
+            plan["unlock_at"] = max(plan["unlock_at"], time.time()) + int(minutes) * 60
+            self._save()
+            log(f"break extended by {minutes} min (until {fmt_clock(plan['unlock_at'])})")
+
+    def retire_plan(self):
+        """Finished plan: clear it so the next client launch asks for a new one."""
+        with self.lock:
+            if self.data["plan"]:
+                self.data = {"plan": None, "games": []}
+                self._save()
+                log("plan finished")
+
+    def add_game(self, game_id, desc, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            plan = self.data["plan"]
+            # Only games started after the break count toward the plan.
+            if not plan or now < plan["unlock_at"] or game_id in self.data["games"]:
                 return False
-            if self.data["limit"] is None:
-                self.data["limit"] = self.cfg["default_games"]
             self.data["games"].append(game_id)
             self._save()
-            log(f"counted game {game_id} ({desc}); {len(self.data['games'])}/{self.data['limit']}")
+            log(f"counted game {game_id} ({desc}); {len(self.data['games'])}/{plan['games']}")
             return True
 
 
@@ -378,7 +437,7 @@ class App:
             w.bind("<Button-3>", self._menu)
 
         self.menu = tk.Menu(self.root, tearoff=0)
-        self.menu.add_command(label="Change today's limit\u2026", command=self.open_dialog)
+        self.menu.add_command(label="Make my plan stricter\u2026", command=self.open_edit_dialog)
 
     def _drag_start(self, e):
         self._dx, self._dy = e.x_root - self.overlay.winfo_x(), e.y_root - self.overlay.winfo_y()
@@ -403,75 +462,125 @@ class App:
             self.overlay.withdraw()
         self.overlay_visible = show
 
-    # ---- limit dialog ----------------------------------------------------
-    def open_dialog(self):
-        if self.dialog is not None:
-            self.dialog.lift()
-            return
-        snap = self.state.snapshot()
-        played = len(snap["games"])
-        current = snap["limit"]
-        lo = max(1, played)
-        if current is None or self.cfg["allow_raising_limit"]:
-            hi = self.cfg["max_games_choice"]
-        else:
-            hi = max(lo, current)
-        start = current if current is not None else self.cfg["default_games"]
-        start = min(max(start, lo), hi)
-
-        d = self.dialog = tk.Toplevel(self.root)
+    # ---- dialogs ---------------------------------------------------------
+    def _dialog_window(self, title):
+        d = tk.Toplevel(self.root)
         d.title("League Limiter")
         d.configure(bg=BG)
         d.resizable(False, False)
         d.attributes("-topmost", True)
-        pad = {"padx": 18}
-        first = current is None
-        tk.Label(d, text="How many games today?" if first else "Change today's limit",
-                 bg=BG, fg=GOLD, font=("Segoe UI", 13, "bold")).pack(pady=(16, 4), **pad)
-        reset = f"{self.cfg['reset_hour']}:00 AM"
-        note = (f"Locked until {reset} once set - you can only lower it."
-                if not self.cfg["allow_raising_limit"] else f"Resets at {reset}.")
-        if played:
-            note = f"Played so far: {played}. " + note
-        tk.Label(d, text=note, bg=BG, fg="#8a8f98", font=("Segoe UI", 9),
-                 wraplength=260, justify="center").pack(pady=(0, 10), **pad)
+        tk.Label(d, text=title, bg=BG, fg=GOLD, font=("Segoe UI", 13, "bold")
+                 ).pack(pady=(16, 4), padx=22)
+        return d
 
-        var = tk.IntVar(value=start)
-        row = tk.Frame(d, bg=BG)
-        row.pack(pady=4)
-
-        def step(delta):
-            var.set(min(max(var.get() + delta, lo), hi))
-            num.config(text=str(var.get()))
-
+    def _stepper(self, parent, label, value, lo, hi, step, fmt, on_change=None):
+        """A '-  value  +' row. Returns an IntVar."""
+        tk.Label(parent, text=label, bg=BG, fg="#8a8f98", font=("Segoe UI", 9)).pack(pady=(10, 0))
+        var = tk.IntVar(value=min(max(value, lo), hi))
+        row = tk.Frame(parent, bg=BG)
+        row.pack(pady=2)
         btn = {"bg": "#1e2430", "fg": FG, "activebackground": "#2a3242", "activeforeground": FG,
                "relief": "flat", "font": ("Segoe UI", 14, "bold"), "width": 3, "bd": 0}
-        tk.Button(row, text="\u2212", command=lambda: step(-1), **btn).pack(side="left")
-        num = tk.Label(row, text=str(start), bg=BG, fg=FG, font=("Segoe UI", 22, "bold"), width=3)
-        num.pack(side="left", padx=8)
-        tk.Button(row, text="+", command=lambda: step(1), **btn).pack(side="left")
 
-        def confirm():
-            self.state.set_limit(var.get())
-            close()
+        def change(delta):
+            var.set(min(max(var.get() + delta, lo), hi))
+            num.config(text=fmt(var.get()))
+            if on_change:
+                on_change()
 
-        def close():
-            if self.state.snapshot()["limit"] is None:
-                self.state.set_limit(self.cfg["default_games"])
-            d.destroy()
-            self.dialog = None
+        tk.Button(row, text="−", command=lambda: change(-step), **btn).pack(side="left")
+        num = tk.Label(row, text=fmt(var.get()), bg=BG, fg=FG, font=("Segoe UI", 20, "bold"), width=7)
+        num.pack(side="left", padx=6)
+        tk.Button(row, text="+", command=lambda: change(step), **btn).pack(side="left")
+        return var
 
-        tk.Button(d, text="Set limit", command=confirm, bg=GOLD, fg=BG, activebackground="#d8bc84",
-                  relief="flat", font=("Segoe UI", 10, "bold"), padx=16, pady=4, bd=0
-                  ).pack(pady=(12, 16))
-        d.protocol("WM_DELETE_WINDOW", close)
-        d.bind("<Return>", lambda _e: confirm())
-        d.bind("<Up>", lambda _e: step(1))
-        d.bind("<Down>", lambda _e: step(-1))
+    def _finish_dialog(self, d, button_text, on_confirm, on_close):
+        tk.Button(d, text=button_text, command=on_confirm, bg=GOLD, fg=BG,
+                  activebackground="#d8bc84", relief="flat", font=("Segoe UI", 10, "bold"),
+                  padx=16, pady=5, bd=0).pack(pady=(14, 18))
+        d.protocol("WM_DELETE_WINDOW", on_close)
+        d.bind("<Return>", lambda _e: on_confirm())
+        d.bind("<Escape>", lambda _e: on_close())
         d.update_idletasks()
         w, h = d.winfo_width(), d.winfo_height()
         d.geometry(f"+{(d.winfo_screenwidth() - w) // 2}+{(d.winfo_screenheight() - h) // 3}")
         d.focus_force()
+
+    def _close_dialog(self):
+        if self.dialog is not None:
+            self.dialog.destroy()
+            self.dialog = None
+
+    def open_plan_dialog(self):
+        """Ask for a new plan: break length, then number of games."""
+        if self.dialog is not None:
+            self.dialog.lift()
+            return
+        cfg = self.cfg
+        step = max(5, cfg["break_step_minutes"])
+        lo_break = max(0, cfg["min_break_minutes"])
+        hi_break = max(lo_break, cfg["max_break_hours"] * 60)
+
+        d = self.dialog = self._dialog_window("Plan your next session")
+        tk.Label(d, text="Take a break first, then play a set number of games.",
+                 bg=BG, fg="#8a8f98", font=("Segoe UI", 9), wraplength=270, justify="center"
+                 ).pack(padx=22)
+        info = tk.Label(d, text="", bg=BG, fg=FG, font=("Segoe UI", 9))
+
+        def update_info():
+            unlock = time.time() + brk.get() * 60
+            g = games.get()
+            when = "right away" if brk.get() == 0 else f"at {fmt_clock(unlock)}"
+            info.config(text=f"You can play {g} game{'s' if g != 1 else ''} {when}.")
+
+        brk = self._stepper(d, "Don't play for", cfg["default_break_minutes"], lo_break, hi_break,
+                            step, lambda m: fmt_duration(m * 60), update_info)
+        games = self._stepper(d, "Then play", cfg["default_games"], 1, cfg["max_games_choice"], 1,
+                              lambda g: f"{g} game{'s' if g != 1 else ''}", update_info)
+        info.pack(pady=(12, 0), padx=22)
+        update_info()
+
+        def confirm():
+            self.state.start_plan(brk.get(), games.get())
+            self._close_dialog()
+
+        def close():  # closing without choosing still starts the default plan
+            confirm()
+
+        self._finish_dialog(d, "Start my break", confirm, close)
+
+    def open_edit_dialog(self):
+        """Make the current plan stricter: a longer break or fewer games."""
+        if self.dialog is not None:
+            self.dialog.lift()
+            return
+        snap = self.state.snapshot()
+        status, secs, left = plan_status(snap)
+        if status in (NONE, DONE):
+            return
+        plan = snap["plan"]
+        played = len(snap["games"])
+        d = self.dialog = self._dialog_window("Make my plan stricter")
+        note = (f"Break ends at {fmt_clock(plan['unlock_at'])}." if status == BREAK
+                else f"Played {played} of {plan['games']}.")
+        tk.Label(d, text=note + " You can only make it stricter.", bg=BG, fg="#8a8f98",
+                 font=("Segoe UI", 9), wraplength=270, justify="center").pack(padx=22)
+        extra = None
+        if status == BREAK:
+            step = max(5, self.cfg["break_step_minutes"])
+            extra = self._stepper(d, "Add to my break", 0, 0, self.cfg["max_break_hours"] * 60,
+                                  step, lambda m: "+" + (fmt_duration(m * 60) if m else "0m"))
+        games = self._stepper(d, "Games after the break" if status == BREAK else "Total games",
+                              plan["games"], max(played, 1 if status == BREAK else played),
+                              plan["games"], 1, lambda g: f"{g} game{'s' if g != 1 else ''}")
+
+        def confirm():
+            if extra is not None:
+                self.state.extend_break(extra.get())
+            self.state.lower_games(games.get())
+            self._close_dialog()
+
+        self._finish_dialog(d, "Save", confirm, self._close_dialog)
 
     # ---- enforcement -----------------------------------------------------
     def close_client(self, pids):
@@ -493,54 +602,84 @@ class App:
     def tick(self):
         try:
             self._tick()
+            self._keep_overlay_on_screen()
         except Exception as e:
             log(f"tick error: {e!r}")
         self.root.after(500, self.tick)
 
+    def _keep_overlay_on_screen(self):
+        if not self.overlay_visible:
+            return
+        ov = self.overlay
+        ov.update_idletasks()
+        x, y, w = ov.winfo_x(), ov.winfo_y(), ov.winfo_reqwidth()
+        max_x = ov.winfo_screenwidth() - w - 8
+        if x > max_x:
+            ov.geometry(f"+{max(0, max_x)}+{y}")
+
     def _tick(self):
         st = self.watcher.status
         snap = self.state.snapshot()
-        limit, played = snap["limit"], len(snap["games"])
+        status, break_left, games_left = plan_status(snap)
 
         if not st["client"]:
             self.close_deadline = None
             self.show_overlay(False)
+            if status == DONE:
+                self.state.retire_plan()  # next launch asks for a new plan
             return
 
-        if limit is None and self.dialog is None:
-            self.open_dialog()
+        phase = st["phase"]
+        # Never close while a match is running - checked both by the client's
+        # reported phase AND by the game process itself, so it holds even if
+        # the client API can't be reached.
+        in_match = st["game"] or phase in PROTECTED_PHASES
+
+        if status == NONE and self.dialog is None and not in_match:
+            self.open_plan_dialog()
 
         # hide the counter during a match (fullscreen game)
         self.show_overlay(not st["game"])
 
-        if limit is None:
-            self.count_lbl.config(text="Set today's limit", fg=FG)
-            self.sub_lbl.config(text="")
-            return
+        allowed, delay = False, None
+        if status == NONE:
+            self.count_lbl.config(text="Plan your session", fg=FG)
+            sub = ""
+        elif status == BREAK:
+            self.count_lbl.config(text="On a break", fg=AMBER)
+            sub = f"{fmt_duration(break_left)} left"
+            delay = self.cfg["break_close_seconds"]
+        elif status == PLAY:
+            played = len(snap["games"])
+            color = GREEN if games_left > 1 else AMBER
+            self.count_lbl.config(text=f"{games_left} game{'s' if games_left != 1 else ''} left",
+                                  fg=color)
+            sub = f"{played}/{snap['plan']['games']} played"
+            allowed = True
+        else:  # DONE
+            self.count_lbl.config(text="All games played", fg=RED)
+            sub = "time for a break"
+            delay = self.cfg["close_delay_seconds"]
 
-        left = max(0, limit - played)
-        phase = st["phase"]
-        color = GREEN if left > 1 else AMBER if left == 1 else RED
-        self.count_lbl.config(text=f"{left} game{'s' if left != 1 else ''} left", fg=color)
-        self.sub_lbl.config(text=f"{played}/{limit} played")
-
-        # Never close while a match is running - checked both by the client's
-        # reported phase AND by the game process itself, so it holds even if
-        # the client API can't be reached.
-        if left > 0 or phase in PROTECTED_PHASES or st["game"]:
+        if allowed or in_match:
             self.close_deadline = None
+            self.sub_lbl.config(text=sub)
             return
 
         now = time.monotonic()
         if phase in QUEUE_PHASES:
-            # Trying to queue with no games left: close almost immediately.
+            # Trying to queue when you're not allowed to play: close almost immediately.
             if self.close_deadline is None or self.close_deadline - now > 3:
                 self.close_deadline = now + 3
+        elif delay is None:  # no plan yet: wait for the prompt
+            self.close_deadline = None
+            self.sub_lbl.config(text=sub)
+            return
         elif self.close_deadline is None:
-            self.close_deadline = now + self.cfg["close_delay_seconds"]
+            self.close_deadline = now + delay
 
         remaining = int(self.close_deadline - now + 0.999)
-        self.sub_lbl.config(text=f"done for today \u2013 closing in {max(0, remaining)}s")
+        self.sub_lbl.config(text=f"{sub} · closing in {max(0, remaining)}s".lstrip(" ·"))
         if now >= self.close_deadline:
             self.close_client(st["client_pids"])
             self.close_deadline = None
