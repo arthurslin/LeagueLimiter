@@ -4,6 +4,8 @@ League Limiter - "take a break, then play N games" for League of Legends.
 * When the League client opens and you have no active plan, it asks for one:
   e.g. "break for 2 hours, then play 3 games".
 * During the break, the client is closed whenever it's opened.
+* Between games you take a short forced break (default 10 minutes): the
+  client closes after each game and stays closed until the break is over.
 * After the break, a small always-on-top counter shows how many games you
   have left (hidden while you're in a match).
 * A game counts when it actually starts (unique game ID from the client's
@@ -14,7 +16,7 @@ League Limiter - "take a break, then play N games" for League of Legends.
 * Plans survive restarts (the unlock time is saved as a clock time).
 
 Standard library only. Run with pythonw.exe so no console window appears.
-Right-click the counter to play fewer games or extend a break.
+Right-click the counter to play fewer games or lengthen a break.
 """
 
 import base64
@@ -57,6 +59,9 @@ DEFAULT_CONFIG = {
     "break_step_minutes": 30,      # how much the -/+ buttons change the break
     "default_games": 3,            # pre-selected number of games
     "max_games_choice": 10,
+    "default_between_games_minutes": 10,  # forced break after each game
+    "min_between_games_minutes": 5,
+    "max_between_games_minutes": 60,
     "count_custom_games": False,
     "count_practice_tool": False,
     "close_delay_seconds": 15,     # after your last game: time to look at stats
@@ -218,11 +223,11 @@ def lcu_get(creds, path):
 # --------------------------------------------------------------------------
 # Plan state: "break until <unlock_at>, then play <games> games"
 # --------------------------------------------------------------------------
-NONE, BREAK, PLAY, DONE = "none", "break", "play", "done"
+NONE, BREAK, PLAY, COOLDOWN, DONE = "none", "break", "play", "cooldown", "done"
 
 
 def plan_status(snap, now=None):
-    """(status, seconds_left_in_break, games_left) for a State snapshot."""
+    """(status, seconds_left_in_break_or_cooldown, games_left) for a State snapshot."""
     now = time.time() if now is None else now
     plan = snap["plan"]
     if not plan:
@@ -230,7 +235,12 @@ def plan_status(snap, now=None):
     if now < plan["unlock_at"]:
         return BREAK, plan["unlock_at"] - now, plan["games"]
     left = plan["games"] - len(snap["games"])
-    return (PLAY, 0, left) if left > 0 else (DONE, 0, 0)
+    if left <= 0:
+        return DONE, 0, 0
+    cooldown_until = plan.get("cooldown_until", 0)
+    if now < cooldown_until:
+        return COOLDOWN, cooldown_until - now, left
+    return PLAY, 0, left
 
 
 def fmt_duration(seconds):
@@ -242,6 +252,10 @@ def fmt_duration(seconds):
     if m:
         return f"{m}m" if m >= 10 else f"{m}m {s:02d}s"
     return f"{s}s"
+
+
+def fmt_minutes(m):
+    return f"{m // 60}h {m % 60:02d}m" if m >= 60 else (f"{m}m" if m else "none")
 
 
 def fmt_clock(ts):
@@ -265,15 +279,17 @@ class State:
             plan = self.data["plan"]
             return {"plan": dict(plan) if plan else None, "games": list(self.data["games"])}
 
-    def start_plan(self, break_minutes, games, now=None):
+    def start_plan(self, break_minutes, games, between_minutes=0, now=None):
         now = time.time() if now is None else now
         with self.lock:
             self.data = {"plan": {"break_minutes": int(break_minutes), "games": int(games),
-                                  "set_at": now, "unlock_at": now + int(break_minutes) * 60},
+                                  "between_minutes": int(between_minutes),
+                                  "set_at": now, "unlock_at": now + int(break_minutes) * 60,
+                                  "cooldown_until": 0, "game_running": False},
                          "games": []}
             self._save()
         log(f"plan: break {break_minutes} min (until {fmt_clock(now + break_minutes * 60)}), "
-            f"then {games} game(s)")
+            f"then {games} game(s), {between_minutes} min between games")
 
     def lower_games(self, games):
         """Only ever makes the plan stricter."""
@@ -296,6 +312,35 @@ class State:
             self._save()
             log(f"break extended by {minutes} min (until {fmt_clock(plan['unlock_at'])})")
 
+    def raise_between_games(self, minutes, now=None):
+        """Lengthen the break between games (also the one you're on right now)."""
+        now = time.time() if now is None else now
+        with self.lock:
+            plan = self.data["plan"]
+            extra = int(minutes) - plan.get("between_minutes", 0) if plan else 0
+            if extra <= 0:
+                return
+            plan["between_minutes"] = int(minutes)
+            if plan.get("cooldown_until", 0) > now:
+                plan["cooldown_until"] += extra * 60
+            self._save()
+            log(f"break between games raised to {minutes} min")
+
+    def end_game(self, now=None):
+        """A counted game just ended: start the break between games."""
+        now = time.time() if now is None else now
+        with self.lock:
+            plan = self.data["plan"]
+            if not plan or not plan.get("game_running"):
+                return False
+            plan["game_running"] = False
+            minutes = plan.get("between_minutes", 0)
+            plan["cooldown_until"] = now + minutes * 60
+            self._save()
+        if minutes:
+            log(f"game ended; break between games until {fmt_clock(now + minutes * 60)}")
+        return True
+
     def retire_plan(self):
         """Finished plan: clear it so the next client launch asks for a new one."""
         with self.lock:
@@ -312,6 +357,7 @@ class State:
             if not plan or now < plan["unlock_at"] or game_id in self.data["games"]:
                 return False
             self.data["games"].append(game_id)
+            plan["game_running"] = True
             self._save()
             log(f"counted game {game_id} ({desc}); {len(self.data['games'])}/{plan['games']}")
             return True
@@ -360,6 +406,10 @@ class Watcher(threading.Thread):
             if gid and counts_toward_limit(session, self.cfg):
                 q = gd.get("queue") or {}
                 self.state.add_game(gid, q.get("description") or q.get("gameMode") or "?")
+
+        elif not game and phase not in COUNT_PHASES:
+            # Match is over (or was, before a restart): start the between-games break.
+            self.state.end_game()
 
         self.status = {"client": bool(client_pids), "game": game, "phase": phase,
                        "client_pids": client_pids}
@@ -525,23 +575,31 @@ class App:
         tk.Label(d, text="Take a break first, then play a set number of games.",
                  bg=BG, fg="#8a8f98", font=("Segoe UI", 9), wraplength=270, justify="center"
                  ).pack(padx=22)
-        info = tk.Label(d, text="", bg=BG, fg=FG, font=("Segoe UI", 9))
+        info = tk.Label(d, text="", bg=BG, fg=FG, font=("Segoe UI", 9), justify="center")
 
         def update_info():
             unlock = time.time() + brk.get() * 60
             g = games.get()
             when = "right away" if brk.get() == 0 else f"at {fmt_clock(unlock)}"
-            info.config(text=f"You can play {g} game{'s' if g != 1 else ''} {when}.")
+            text = f"You can play {g} game{'s' if g != 1 else ''} {when}."
+            if between is not None and g > 1 and between.get():
+                text += f"\n{fmt_minutes(between.get())} break after each game."
+            info.config(text=text)
 
+        between = None  # created below; update_info runs before it exists
         brk = self._stepper(d, "Don't play for", cfg["default_break_minutes"], lo_break, hi_break,
-                            step, lambda m: fmt_duration(m * 60), update_info)
+                            step, lambda m: fmt_duration(m * 60), lambda: update_info())
         games = self._stepper(d, "Then play", cfg["default_games"], 1, cfg["max_games_choice"], 1,
                               lambda g: f"{g} game{'s' if g != 1 else ''}", update_info)
+        lo_between = max(0, cfg["min_between_games_minutes"])
+        between = self._stepper(d, "Break between games", cfg["default_between_games_minutes"],
+                                lo_between, max(lo_between, cfg["max_between_games_minutes"]), 5,
+                                fmt_minutes, update_info)
         info.pack(pady=(12, 0), padx=22)
         update_info()
 
         def confirm():
-            self.state.start_plan(brk.get(), games.get())
+            self.state.start_plan(brk.get(), games.get(), between.get())
             self._close_dialog()
 
         def close():  # closing without choosing still starts the default plan
@@ -561,8 +619,12 @@ class App:
         plan = snap["plan"]
         played = len(snap["games"])
         d = self.dialog = self._dialog_window("Make my plan stricter")
-        note = (f"Break ends at {fmt_clock(plan['unlock_at'])}." if status == BREAK
-                else f"Played {played} of {plan['games']}.")
+        if status == BREAK:
+            note = f"Break ends at {fmt_clock(plan['unlock_at'])}."
+        elif status == COOLDOWN:
+            note = f"Played {played} of {plan['games']}. Next game at {fmt_clock(plan['cooldown_until'])}."
+        else:
+            note = f"Played {played} of {plan['games']}."
         tk.Label(d, text=note + " You can only make it stricter.", bg=BG, fg="#8a8f98",
                  font=("Segoe UI", 9), wraplength=270, justify="center").pack(padx=22)
         extra = None
@@ -573,11 +635,16 @@ class App:
         games = self._stepper(d, "Games after the break" if status == BREAK else "Total games",
                               plan["games"], max(played, 1 if status == BREAK else played),
                               plan["games"], 1, lambda g: f"{g} game{'s' if g != 1 else ''}")
+        cur_between = plan.get("between_minutes", 0)
+        between = self._stepper(d, "Break between games", cur_between, cur_between,
+                                max(cur_between, self.cfg["max_between_games_minutes"]), 5,
+                                fmt_minutes)
 
         def confirm():
             if extra is not None:
                 self.state.extend_break(extra.get())
             self.state.lower_games(games.get())
+            self.state.raise_between_games(between.get())
             self._close_dialog()
 
         self._finish_dialog(d, "Save", confirm, self._close_dialog)
@@ -656,6 +723,10 @@ class App:
                                   fg=color)
             sub = f"{played}/{snap['plan']['games']} played"
             allowed = True
+        elif status == COOLDOWN:
+            self.count_lbl.config(text="Break between games", fg=AMBER)
+            sub = f"{fmt_duration(break_left)} left"
+            delay = self.cfg["close_delay_seconds"]
         else:  # DONE
             self.count_lbl.config(text="All games played", fg=RED)
             sub = "time for a break"

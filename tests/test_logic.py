@@ -146,6 +146,65 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(lim.State(self.cfg).snapshot()["plan"], None)
 
 
+class BetweenGamesTests(unittest.TestCase):
+    T0 = 1_800_000_000.0
+
+    def setUp(self):
+        if os.path.exists(lim.STATE_FILE):
+            os.remove(lim.STATE_FILE)
+        self.st = lim.State(dict(lim.DEFAULT_CONFIG))
+        self.st.start_plan(60, 3, 10, now=self.T0)
+        self.play = self.T0 + 3600
+
+    def status(self, at):
+        return lim.plan_status(self.st.snapshot(), now=at)
+
+    def test_break_starts_when_game_ends(self):
+        self.assertTrue(self.st.add_game(1, "t", now=self.play))
+        self.assertEqual(self.status(self.play + 1800)[0], lim.PLAY)  # still in the game
+        end = self.play + 1800
+        self.assertTrue(self.st.end_game(now=end))
+        status, secs, left = self.status(end + 60)
+        self.assertEqual((status, left), (lim.COOLDOWN, 2))
+        self.assertAlmostEqual(secs, 9 * 60)
+        self.assertEqual(self.status(end + 600)[0], lim.PLAY)
+
+    def test_end_game_only_once_per_game(self):
+        self.st.add_game(1, "t", now=self.play)
+        self.assertTrue(self.st.end_game(now=self.play + 100))
+        self.assertFalse(self.st.end_game(now=self.play + 500))  # idle polls don't restart it
+        self.assertEqual(self.status(self.play + 700)[0], lim.PLAY)
+
+    def test_no_break_before_any_game(self):
+        self.assertFalse(self.st.end_game(now=self.play))
+        self.assertEqual(self.status(self.play)[0], lim.PLAY)
+
+    def test_last_game_goes_to_done(self):
+        for gid in (1, 2, 3):
+            self.st.add_game(gid, "t", now=self.play)
+        self.st.end_game(now=self.play)
+        self.assertEqual(self.status(self.play + 1)[0], lim.DONE)
+
+    def test_pending_end_survives_restart(self):
+        self.st.add_game(1, "t", now=self.play)
+        st2 = lim.State(dict(lim.DEFAULT_CONFIG))  # app restarted mid-game
+        self.assertTrue(st2.end_game(now=self.play + 100))
+        self.assertEqual(lim.plan_status(st2.snapshot(), now=self.play + 200)[0], lim.COOLDOWN)
+
+    def test_raise_between_games_extends_current_break(self):
+        self.st.add_game(1, "t", now=self.play)
+        self.st.end_game(now=self.play)
+        self.st.raise_between_games(20, now=self.play + 60)
+        self.assertEqual(self.status(self.play + 15 * 60)[0], lim.COOLDOWN)
+        self.assertEqual(self.status(self.play + 20 * 60)[0], lim.PLAY)
+        self.st.raise_between_games(5, now=self.play)  # can't lower it
+        self.assertEqual(self.st.snapshot()["plan"]["between_minutes"], 20)
+
+    def test_fmt_minutes(self):
+        self.assertEqual(lim.fmt_minutes(0), "none")
+        self.assertEqual(lim.fmt_minutes(10), "10m")
+        self.assertEqual(lim.fmt_minutes(90), "1h 30m")
+
 class ProcessHelperTests(unittest.TestCase):
     def test_lists_own_process(self):
         names = [n for _, n in lim.list_procs()]
