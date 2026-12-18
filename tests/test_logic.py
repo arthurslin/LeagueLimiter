@@ -36,26 +36,14 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(lim.DATA_DIR.startswith(_TMP))
 
 
-class DayKeyTests(unittest.TestCase):
-    def test_reset_hour_shifts_day(self):
-        cfg = dict(lim.DEFAULT_CONFIG, reset_hour=4)
-        real = lim.datetime.datetime
-
-        class Fake(real):
-            now_value = None
-
-            @classmethod
-            def now(cls, tz=None):
-                return cls.now_value
-
-        lim.datetime.datetime = Fake
-        try:
-            Fake.now_value = real(2026, 11, 26, 3, 59)
-            self.assertEqual(lim.day_key(cfg), "2026-11-25")
-            Fake.now_value = real(2026, 11, 26, 4, 0)
-            self.assertEqual(lim.day_key(cfg), "2026-11-26")
-        finally:
-            lim.datetime.datetime = real
+class FormatTests(unittest.TestCase):
+    def test_durations(self):
+        self.assertEqual(lim.fmt_duration(2 * 3600), "2h 00m")
+        self.assertEqual(lim.fmt_duration(90 * 60), "1h 30m")
+        self.assertEqual(lim.fmt_duration(42 * 60), "42m")
+        self.assertEqual(lim.fmt_duration(5 * 60 + 7), "5m 07s")
+        self.assertEqual(lim.fmt_duration(30), "30s")
+        self.assertEqual(lim.fmt_duration(-5), "0s")
 
 
 class CountingRuleTests(unittest.TestCase):
@@ -80,39 +68,188 @@ class CountingRuleTests(unittest.TestCase):
         self.assertFalse(lim.PROTECTED_PHASES & lim.QUEUE_PHASES)
 
 
-class StateTests(unittest.TestCase):
+class PlanTests(unittest.TestCase):
+    T0 = 1_800_000_000.0  # fixed "now" for deterministic tests
+
     def setUp(self):
         if os.path.exists(lim.STATE_FILE):
             os.remove(lim.STATE_FILE)
         self.cfg = dict(lim.DEFAULT_CONFIG)
+        self.st = lim.State(self.cfg)
+
+    def status(self, at):
+        return lim.plan_status(self.st.snapshot(), now=at)
+
+    def test_no_plan(self):
+        self.assertEqual(self.status(self.T0)[0], lim.NONE)
+
+    def test_break_then_play_then_done(self):
+        self.st.start_plan(120, 3, now=self.T0)
+        status, secs, games = self.status(self.T0 + 60)
+        self.assertEqual((status, games), (lim.BREAK, 3))
+        self.assertAlmostEqual(secs, 119 * 60)
+        self.assertEqual(self.status(self.T0 + 120 * 60), (lim.PLAY, 0, 3))
+        after = self.T0 + 121 * 60
+        for gid in (1, 2, 3):
+            self.assertTrue(self.st.add_game(gid, "x", now=after))
+        self.assertEqual(self.status(after)[0], lim.DONE)
+
+    def test_games_during_break_dont_count(self):
+        self.st.start_plan(60, 2, now=self.T0)
+        self.assertFalse(self.st.add_game(1, "x", now=self.T0 + 10))
+        self.assertEqual(self.st.snapshot()["games"], [])
+
+    def test_no_plan_doesnt_count(self):
+        self.assertFalse(self.st.add_game(1, "x", now=self.T0))
 
     def test_reconnect_does_not_double_count(self):
-        st = lim.State(self.cfg)
-        st.set_limit(2)
-        self.assertTrue(st.add_game(111, "x"))
-        self.assertFalse(st.add_game(111, "x"))
-        self.assertEqual(st.snapshot()["games"], [111])
+        self.st.start_plan(0, 2, now=self.T0)
+        self.assertTrue(self.st.add_game(111, "x", now=self.T0 + 1))
+        self.assertFalse(self.st.add_game(111, "x", now=self.T0 + 2))
+        self.assertEqual(self.status(self.T0 + 3), (lim.PLAY, 0, 1))
 
     def test_survives_restart(self):
-        st = lim.State(self.cfg)
-        st.set_limit(2)
-        st.add_game(1, "x")
-        st.add_game(2, "x")
-        again = lim.State(self.cfg).snapshot()
-        self.assertEqual(again["limit"], 2)
-        self.assertEqual(again["games"], [1, 2])
+        self.st.start_plan(180, 10, now=self.T0)
+        again = lim.State(self.cfg)
+        snap = again.snapshot()
+        self.assertEqual(snap["plan"]["games"], 10)
+        self.assertEqual(snap["plan"]["unlock_at"], self.T0 + 180 * 60)
+        self.assertEqual(lim.plan_status(snap, now=self.T0 + 3600)[0], lim.BREAK)
 
-    def test_new_day_resets(self):
-        lim.save_json(lim.STATE_FILE, {"day": "2000-01-01", "limit": 1, "games": [5]})
-        snap = lim.State(self.cfg).snapshot()
-        self.assertIsNone(snap["limit"])
-        self.assertEqual(snap["games"], [])
+    def test_old_daily_state_is_ignored(self):
+        lim.save_json(lim.STATE_FILE, {"day": "2026-11-25", "limit": 1, "games": [5]})
+        self.assertEqual(lim.plan_status(lim.State(self.cfg).snapshot())[0], lim.NONE)
 
-    def test_game_without_limit_uses_default(self):
-        st = lim.State(self.cfg)
-        st.add_game(9, "x")
-        self.assertEqual(st.snapshot()["limit"], self.cfg["default_games"])
+    def test_lower_games_only_goes_down(self):
+        self.st.start_plan(0, 5, now=self.T0)
+        self.st.add_game(1, "x", now=self.T0 + 1)
+        self.st.lower_games(8)
+        self.assertEqual(self.st.snapshot()["plan"]["games"], 5)
+        self.st.lower_games(3)
+        self.assertEqual(self.st.snapshot()["plan"]["games"], 3)
+        self.st.lower_games(0)  # can't go below games already played
+        self.assertEqual(self.st.snapshot()["plan"]["games"], 1)
 
+    def test_extend_break(self):
+        self.st.start_plan(60, 1)
+        before = self.st.snapshot()["plan"]["unlock_at"]
+        self.st.extend_break(30)
+        self.assertAlmostEqual(self.st.snapshot()["plan"]["unlock_at"], before + 1800, delta=1)
+        self.st.extend_break(-30)  # ignored
+        self.assertAlmostEqual(self.st.snapshot()["plan"]["unlock_at"], before + 1800, delta=1)
+
+    def test_retire_plan(self):
+        self.st.start_plan(0, 1, now=self.T0)
+        self.st.add_game(1, "x", now=self.T0 + 1)
+        self.st.retire_plan()
+        self.assertEqual(self.status(self.T0 + 2)[0], lim.NONE)
+        self.assertEqual(lim.State(self.cfg).snapshot()["plan"], None)
+
+
+class BetweenGamesTests(unittest.TestCase):
+    T0 = 1_800_000_000.0
+
+    def setUp(self):
+        if os.path.exists(lim.STATE_FILE):
+            os.remove(lim.STATE_FILE)
+        self.st = lim.State(dict(lim.DEFAULT_CONFIG))
+        self.st.start_plan(60, 3, 10, now=self.T0)
+        self.play = self.T0 + 3600
+
+    def status(self, at):
+        return lim.plan_status(self.st.snapshot(), now=at)
+
+    def test_break_starts_when_game_ends(self):
+        self.assertTrue(self.st.add_game(1, "t", now=self.play))
+        self.assertEqual(self.status(self.play + 1800)[0], lim.PLAY)  # still in the game
+        end = self.play + 1800
+        self.assertTrue(self.st.end_game(now=end))
+        status, secs, left = self.status(end + 60)
+        self.assertEqual((status, left), (lim.COOLDOWN, 2))
+        self.assertAlmostEqual(secs, 9 * 60)
+        self.assertEqual(self.status(end + 600)[0], lim.PLAY)
+
+    def test_end_game_only_once_per_game(self):
+        self.st.add_game(1, "t", now=self.play)
+        self.assertTrue(self.st.end_game(now=self.play + 100))
+        self.assertFalse(self.st.end_game(now=self.play + 500))  # idle polls don't restart it
+        self.assertEqual(self.status(self.play + 700)[0], lim.PLAY)
+
+    def test_no_break_before_any_game(self):
+        self.assertFalse(self.st.end_game(now=self.play))
+        self.assertEqual(self.status(self.play)[0], lim.PLAY)
+
+    def test_last_game_goes_to_done(self):
+        for gid in (1, 2, 3):
+            self.st.add_game(gid, "t", now=self.play)
+        self.st.end_game(now=self.play)
+        self.assertEqual(self.status(self.play + 1)[0], lim.DONE)
+
+    def test_pending_end_survives_restart(self):
+        self.st.add_game(1, "t", now=self.play)
+        st2 = lim.State(dict(lim.DEFAULT_CONFIG))  # app restarted mid-game
+        self.assertTrue(st2.end_game(now=self.play + 100))
+        self.assertEqual(lim.plan_status(st2.snapshot(), now=self.play + 200)[0], lim.COOLDOWN)
+
+    def test_raise_between_games_extends_current_break(self):
+        self.st.add_game(1, "t", now=self.play)
+        self.st.end_game(now=self.play)
+        self.st.raise_between_games(20, now=self.play + 60)
+        self.assertEqual(self.status(self.play + 15 * 60)[0], lim.COOLDOWN)
+        self.assertEqual(self.status(self.play + 20 * 60)[0], lim.PLAY)
+        self.st.raise_between_games(5, now=self.play)  # can't lower it
+        self.assertEqual(self.st.snapshot()["plan"]["between_minutes"], 20)
+
+    def test_fmt_minutes(self):
+        self.assertEqual(lim.fmt_minutes(0), "none")
+        self.assertEqual(lim.fmt_minutes(10), "10m")
+        self.assertEqual(lim.fmt_minutes(90), "1h 30m")
+
+class LastChoiceTests(unittest.TestCase):
+    def setUp(self):
+        if os.path.exists(lim.LAST_CHOICE_FILE):
+            os.remove(lim.LAST_CHOICE_FILE)
+        self.cfg = dict(lim.DEFAULT_CONFIG)
+
+    def test_defaults_before_any_plan(self):
+        self.assertEqual(lim.last_choice(self.cfg), {"break_minutes": 120, "games": 3,
+                                                     "between_minutes": 10})
+
+    def test_remembers_previous_plan(self):
+        lim.State(self.cfg).start_plan(180, 10, 20)
+        self.assertEqual(lim.last_choice(self.cfg), {"break_minutes": 180, "games": 10,
+                                                     "between_minutes": 20})
+
+    def test_bad_file_falls_back(self):
+        with open(lim.LAST_CHOICE_FILE, "w") as f:
+            f.write('{"games": "lots"}')
+        self.assertEqual(lim.last_choice(self.cfg)["games"], 3)
+
+class LockOutTests(unittest.TestCase):
+    T0 = 1_800_000_000.0
+
+    def setUp(self):
+        if os.path.exists(lim.STATE_FILE):
+            os.remove(lim.STATE_FILE)
+        self.st = lim.State(dict(lim.DEFAULT_CONFIG))
+        self.st.start_plan(60, 3, 10, now=self.T0)
+        self.play = self.T0 + 3600
+
+    def test_lock_out_while_playing(self):
+        self.st.add_game(1, "t", now=self.play)
+        self.st.lock_out()
+        self.assertEqual(lim.plan_status(self.st.snapshot(), now=self.play + 1)[0], lim.DONE)
+        self.assertEqual(self.st.snapshot()["plan"]["games"], 1)
+
+    def test_lock_out_during_break_keeps_break(self):
+        self.st.lock_out()
+        self.assertEqual(lim.plan_status(self.st.snapshot(), now=self.T0 + 60)[0], lim.BREAK)
+        self.assertEqual(lim.plan_status(self.st.snapshot(), now=self.play)[0], lim.DONE)
+
+    def test_lock_out_survives_restart(self):
+        self.st.lock_out()
+        snap = lim.State(dict(lim.DEFAULT_CONFIG)).snapshot()
+        self.assertEqual(lim.plan_status(snap, now=self.play)[0], lim.DONE)
 
 class ProcessHelperTests(unittest.TestCase):
     def test_lists_own_process(self):

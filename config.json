@@ -1,10 +1,16 @@
 {
-  "reset_hour": 4,
-  "default_games": 1,
+  "default_break_minutes": 120,
+  "min_break_minutes": 60,
+  "max_break_hours": 24,
+  "break_step_minutes": 30,
+  "default_games": 3,
   "max_games_choice": 10,
-  "allow_raising_limit": false,
+  "default_between_games_minutes": 10,
+  "min_between_games_minutes": 5,
+  "max_between_games_minutes": 60,
   "count_custom_games": false,
   "count_practice_tool": false,
   "close_delay_seconds": 15,
+  "break_close_seconds": 10,
   "league_dir": "C:\\Riot Games\\League of Legends"
 }
