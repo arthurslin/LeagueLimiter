@@ -43,6 +43,7 @@ This starts the app now and adds it to your Startup folder. To remove it, run `u
 ## Usage
 
 - Right-click the counter and choose **Make my plan stricter** to add time to a break, play fewer games, or lengthen the break between games. A plan can't be loosened once it has started.
+- The plan prompt starts with the choices from your previous plan, so repeating a routine is one click. Before your first plan it uses the defaults from `config.json`.
 - If you close the plan prompt without choosing, the pre-selected plan starts.
 - Your plan and log are stored in `%LOCALAPPDATA%\LeagueLimiter`.
 

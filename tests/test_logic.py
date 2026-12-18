@@ -205,6 +205,26 @@ class BetweenGamesTests(unittest.TestCase):
         self.assertEqual(lim.fmt_minutes(10), "10m")
         self.assertEqual(lim.fmt_minutes(90), "1h 30m")
 
+class LastChoiceTests(unittest.TestCase):
+    def setUp(self):
+        if os.path.exists(lim.LAST_CHOICE_FILE):
+            os.remove(lim.LAST_CHOICE_FILE)
+        self.cfg = dict(lim.DEFAULT_CONFIG)
+
+    def test_defaults_before_any_plan(self):
+        self.assertEqual(lim.last_choice(self.cfg), {"break_minutes": 120, "games": 3,
+                                                     "between_minutes": 10})
+
+    def test_remembers_previous_plan(self):
+        lim.State(self.cfg).start_plan(180, 10, 20)
+        self.assertEqual(lim.last_choice(self.cfg), {"break_minutes": 180, "games": 10,
+                                                     "between_minutes": 20})
+
+    def test_bad_file_falls_back(self):
+        with open(lim.LAST_CHOICE_FILE, "w") as f:
+            f.write('{"games": "lots"}')
+        self.assertEqual(lim.last_choice(self.cfg)["games"], 3)
+
 class ProcessHelperTests(unittest.TestCase):
     def test_lists_own_process(self):
         names = [n for _, n in lim.list_procs()]

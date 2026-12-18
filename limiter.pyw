@@ -49,6 +49,7 @@ if DEMO:
 os.makedirs(DATA_DIR, exist_ok=True)
 STATE_FILE = os.path.join(DATA_DIR, "plan.json")
 UI_FILE = os.path.join(DATA_DIR, "ui.json")
+LAST_CHOICE_FILE = os.path.join(DATA_DIR, "last_choice.json")  # pre-fills the prompt
 LOG_FILE = os.path.join(DATA_DIR, "limiter.log")
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
 
@@ -290,6 +291,11 @@ class State:
             self._save()
         log(f"plan: break {break_minutes} min (until {fmt_clock(now + break_minutes * 60)}), "
             f"then {games} game(s), {between_minutes} min between games")
+        try:  # remembered so the next prompt starts with the same choices
+            save_json(LAST_CHOICE_FILE, {"break_minutes": int(break_minutes), "games": int(games),
+                                         "between_minutes": int(between_minutes)})
+        except OSError:
+            pass
 
     def lower_games(self, games):
         """Only ever makes the plan stricter."""
@@ -361,6 +367,18 @@ class State:
             self._save()
             log(f"counted game {game_id} ({desc}); {len(self.data['games'])}/{plan['games']}")
             return True
+
+
+def last_choice(cfg):
+    """What to pre-select in the plan prompt: your previous plan, else the config defaults."""
+    choice = {"break_minutes": cfg["default_break_minutes"], "games": cfg["default_games"],
+              "between_minutes": cfg["default_between_games_minutes"]}
+    saved = load_json(LAST_CHOICE_FILE, {})
+    if isinstance(saved, dict):
+        for k in choice:
+            if isinstance(saved.get(k), int):
+                choice[k] = saved[k]
+    return choice
 
 
 def counts_toward_limit(session, cfg):
@@ -539,7 +557,7 @@ class App:
                 on_change()
 
         tk.Button(row, text="−", command=lambda: change(-step), **btn).pack(side="left")
-        num = tk.Label(row, text=fmt(var.get()), bg=BG, fg=FG, font=("Segoe UI", 20, "bold"), width=7)
+        num = tk.Label(row, text=fmt(var.get()), bg=BG, fg=FG, font=("Segoe UI", 20, "bold"), width=8)
         num.pack(side="left", padx=6)
         tk.Button(row, text="+", command=lambda: change(step), **btn).pack(side="left")
         return var
@@ -587,12 +605,13 @@ class App:
             info.config(text=text)
 
         between = None  # created below; update_info runs before it exists
-        brk = self._stepper(d, "Don't play for", cfg["default_break_minutes"], lo_break, hi_break,
+        last = last_choice(cfg)
+        brk = self._stepper(d, "Don't play for", last["break_minutes"], lo_break, hi_break,
                             step, lambda m: fmt_duration(m * 60), lambda: update_info())
-        games = self._stepper(d, "Then play", cfg["default_games"], 1, cfg["max_games_choice"], 1,
+        games = self._stepper(d, "Then play", last["games"], 1, cfg["max_games_choice"], 1,
                               lambda g: f"{g} game{'s' if g != 1 else ''}", update_info)
         lo_between = max(0, cfg["min_between_games_minutes"])
-        between = self._stepper(d, "Break between games", cfg["default_between_games_minutes"],
+        between = self._stepper(d, "Break between games", last["between_minutes"],
                                 lo_between, max(lo_between, cfg["max_between_games_minutes"]), 5,
                                 fmt_minutes, update_info)
         info.pack(pady=(12, 0), padx=22)
