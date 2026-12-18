@@ -225,6 +225,32 @@ class LastChoiceTests(unittest.TestCase):
             f.write('{"games": "lots"}')
         self.assertEqual(lim.last_choice(self.cfg)["games"], 3)
 
+class LockOutTests(unittest.TestCase):
+    T0 = 1_800_000_000.0
+
+    def setUp(self):
+        if os.path.exists(lim.STATE_FILE):
+            os.remove(lim.STATE_FILE)
+        self.st = lim.State(dict(lim.DEFAULT_CONFIG))
+        self.st.start_plan(60, 3, 10, now=self.T0)
+        self.play = self.T0 + 3600
+
+    def test_lock_out_while_playing(self):
+        self.st.add_game(1, "t", now=self.play)
+        self.st.lock_out()
+        self.assertEqual(lim.plan_status(self.st.snapshot(), now=self.play + 1)[0], lim.DONE)
+        self.assertEqual(self.st.snapshot()["plan"]["games"], 1)
+
+    def test_lock_out_during_break_keeps_break(self):
+        self.st.lock_out()
+        self.assertEqual(lim.plan_status(self.st.snapshot(), now=self.T0 + 60)[0], lim.BREAK)
+        self.assertEqual(lim.plan_status(self.st.snapshot(), now=self.play)[0], lim.DONE)
+
+    def test_lock_out_survives_restart(self):
+        self.st.lock_out()
+        snap = lim.State(dict(lim.DEFAULT_CONFIG)).snapshot()
+        self.assertEqual(lim.plan_status(snap, now=self.play)[0], lim.DONE)
+
 class ProcessHelperTests(unittest.TestCase):
     def test_lists_own_process(self):
         names = [n for _, n in lim.list_procs()]

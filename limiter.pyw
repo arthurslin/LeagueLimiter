@@ -347,6 +347,19 @@ class State:
             log(f"game ended; break between games until {fmt_clock(now + minutes * 60)}")
         return True
 
+    def lock_out(self):
+        """Stop playing now: no games left in this plan (a running game still finishes)."""
+        with self.lock:
+            plan = self.data["plan"]
+            if not plan:
+                return
+            played = len(self.data["games"])
+            if plan["games"] > played:
+                plan["games"] = played
+                plan["locked_out"] = True
+                self._save()
+                log(f"locked out by request after {played} game(s)")
+
     def retire_plan(self):
         """Finished plan: clear it so the next client launch asks for a new one."""
         with self.lock:
@@ -490,6 +503,11 @@ class App:
         self.count_lbl.pack(side="left")
         self.sub_lbl = tk.Label(inner, text="", bg=BG, fg="#8a8f98", font=("Segoe UI", 9))
         self.sub_lbl.pack(side="left", padx=(6, 0))
+        self.lock_btn = tk.Label(inner, text="\U0001F512 Lock out", bg="#2a1d1f", fg=RED,
+                                 font=("Segoe UI", 8, "bold"), padx=6, cursor="hand2")
+        self.lock_btn.bind("<Button-1>", lambda _e: self.open_lockout_dialog())
+        self.lock_btn.bind("<Button-3>", self._menu)
+        self.lock_btn_visible = False
 
         ui = load_json(UI_FILE, {})
         x = ui.get("x", ov.winfo_screenwidth() - 320)
@@ -506,6 +524,7 @@ class App:
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="Make my plan stricter\u2026", command=self.open_edit_dialog)
+        self.menu.add_command(label="Lock me out now\u2026", command=self.open_lockout_dialog)
 
     def _drag_start(self, e):
         self._dx, self._dy = e.x_root - self.overlay.winfo_x(), e.y_root - self.overlay.winfo_y()
@@ -668,6 +687,33 @@ class App:
 
         self._finish_dialog(d, "Save", confirm, self._close_dialog)
 
+    def open_lockout_dialog(self):
+        """Confirm, then set the games left to 0."""
+        if self.dialog is not None:
+            self.dialog.lift()
+            return
+        snap = self.state.snapshot()
+        status, _secs, left = plan_status(snap)
+        if status in (NONE, DONE):
+            return
+        d = self.dialog = self._dialog_window("Lock me out?")
+        if status == BREAK:
+            text = (f"You won't get the {left} game{'s' if left != 1 else ''} after this break. "
+                    "When it ends you'll plan a new session.")
+        else:
+            text = (f"You have {left} game{'s' if left != 1 else ''} left. Locking out sets that "
+                    "to 0 and closes the client. You can't undo this.")
+        tk.Label(d, text=text, bg=BG, fg=FG, font=("Segoe UI", 9), wraplength=270,
+                 justify="center").pack(padx=22, pady=(6, 0))
+        tk.Label(d, text="A game in progress always gets to finish.", bg=BG, fg="#8a8f98",
+                 font=("Segoe UI", 9)).pack(padx=22, pady=(6, 0))
+
+        def confirm():
+            self.state.lock_out()
+            self._close_dialog()
+
+        self._finish_dialog(d, "Lock me out", confirm, self._close_dialog)
+
     # ---- enforcement -----------------------------------------------------
     def close_client(self, pids):
         # Last-second safety check with a fresh process list (status can be ~2s old).
@@ -726,6 +772,13 @@ class App:
 
         # hide the counter during a match (fullscreen game)
         self.show_overlay(not st["game"])
+        show_lock = status in (BREAK, PLAY, COOLDOWN)
+        if show_lock != self.lock_btn_visible:
+            if show_lock:
+                self.lock_btn.pack(side="left", padx=(10, 0))
+            else:
+                self.lock_btn.pack_forget()
+            self.lock_btn_visible = show_lock
 
         allowed, delay = False, None
         if status == NONE:
