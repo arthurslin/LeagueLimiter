@@ -94,6 +94,11 @@ class PlanTests(unittest.TestCase):
             self.assertTrue(self.st.add_game(gid, "x", now=after))
         self.assertEqual(self.status(after)[0], lim.DONE)
 
+    def test_no_break_plays_right_away(self):
+        self.st.start_plan(0, 2, between_minutes=10, now=self.T0)
+        self.assertEqual(self.status(self.T0), (lim.PLAY, 0, 2))
+        self.assertTrue(self.st.add_game(1, "x", now=self.T0 + 5))
+
     def test_games_during_break_dont_count(self):
         self.st.start_plan(60, 2, now=self.T0)
         self.assertFalse(self.st.add_game(1, "x", now=self.T0 + 10))

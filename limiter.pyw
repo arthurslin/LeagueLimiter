@@ -55,13 +55,13 @@ CONFIG_FILE = os.path.join(APP_DIR, "config.json")
 
 DEFAULT_CONFIG = {
     "default_break_minutes": 120,  # pre-selected break length in the prompt
-    "min_break_minutes": 60,       # shortest break you're allowed to pick
+    "min_break_minutes": 0,        # shortest break you're allowed to pick (0 = play right away)
     "max_break_hours": 24,
     "break_step_minutes": 30,      # how much the -/+ buttons change the break
     "default_games": 3,            # pre-selected number of games
     "max_games_choice": 10,
     "default_between_games_minutes": 10,  # forced break after each game
-    "min_between_games_minutes": 5,
+    "min_between_games_minutes": 0,
     "max_between_games_minutes": 60,
     "count_custom_games": False,
     "count_practice_tool": False,
@@ -609,7 +609,7 @@ class App:
         hi_break = max(lo_break, cfg["max_break_hours"] * 60)
 
         d = self.dialog = self._dialog_window("Plan your next session")
-        tk.Label(d, text="Take a break first, then play a set number of games.",
+        tk.Label(d, text="Take a break first (or skip it), then play a set number of games.",
                  bg=BG, fg="#8a8f98", font=("Segoe UI", 9), wraplength=270, justify="center"
                  ).pack(padx=22)
         info = tk.Label(d, text="", bg=BG, fg=FG, font=("Segoe UI", 9), justify="center")
@@ -626,7 +626,7 @@ class App:
         between = None  # created below; update_info runs before it exists
         last = last_choice(cfg)
         brk = self._stepper(d, "Don't play for", last["break_minutes"], lo_break, hi_break,
-                            step, lambda m: fmt_duration(m * 60), lambda: update_info())
+                            step, lambda m: fmt_duration(m * 60) if m else "No break", lambda: update_info())
         games = self._stepper(d, "Then play", last["games"], 1, cfg["max_games_choice"], 1,
                               lambda g: f"{g} game{'s' if g != 1 else ''}", update_info)
         lo_between = max(0, cfg["min_between_games_minutes"])
@@ -643,7 +643,7 @@ class App:
         def close():  # closing without choosing still starts the default plan
             confirm()
 
-        self._finish_dialog(d, "Start my break", confirm, close)
+        self._finish_dialog(d, "Start my plan", confirm, close)
 
     def open_edit_dialog(self):
         """Make the current plan stricter: a longer break or fewer games."""

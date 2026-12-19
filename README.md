@@ -9,13 +9,13 @@
 
 A small Windows app that makes you take a break from League of Legends, then lets you play a set number of games.
 
-- **Plan a session:** when you open the League client, it asks for a plan, such as "don't play for 2 hours, then play 3 games" or "3 hours, then 10 games".
+- **Plan a session:** when you open the League client, it asks for a plan, such as "don't play for 2 hours, then play 3 games", "3 hours, then 10 games", or "no break, play 2 games now".
 - **Break lockout:** during the break, the League client closes 10 seconds after you open it. The counter shows how long is left.
 - **Break between games:** after each game you take a forced break (10 minutes by default, set in the prompt). The client closes 15 seconds after the game ends and closes again if you open it before the break is over.
 - **Live counter:** after the break, a small always-on-top counter shows how many games you have left. It hides during matches and you can drag it anywhere.
 - **Accurate counting:** a game counts when it actually starts, using the client's local API and the game ID. Reconnects, champ-select dodges, Practice Tool and custom games don't count.
 - **Safe enforcement:** when your games are used up, the client closes 15 seconds after your last game ends. If you try to queue when you're not allowed to play, it closes within about 3 seconds. It **never** closes anything during champ select or a match, so you never get a dodge or leaver penalty.
-- **Next session:** the next time you open the client after finishing, it asks for a new plan. Every plan starts with a break of at least 1 hour.
+- **Next session:** the next time you open the client after finishing, it asks for a new plan. You can skip the break (set it to "No break") and play right away.
 - **Survives restarts:** your plan and count are saved as they happen. The break ends at a set clock time, so restarting your PC doesn't reset it.
 - **No dependencies:** it uses only the Python standard library.
 
@@ -53,13 +53,13 @@ This starts the app now and adds it to your Startup folder. To remove it, run `u
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `default_break_minutes` | `120` | Break length pre-selected in the prompt |
-| `min_break_minutes` | `60` | Shortest break you can pick |
+| `min_break_minutes` | `0` | Shortest break you can pick (`0` lets you play right away) |
 | `max_break_hours` | `24` | Longest break you can pick |
 | `break_step_minutes` | `30` | How much the − / + buttons change the break |
 | `default_games` | `3` | Number of games pre-selected in the prompt |
 | `max_games_choice` | `10` | Most games the prompt offers |
 | `default_between_games_minutes` | `10` | Break between games pre-selected in the prompt |
-| `min_between_games_minutes` | `5` | Shortest break between games you can pick |
+| `min_between_games_minutes` | `0` | Shortest break between games you can pick (`0` turns it off) |
 | `max_between_games_minutes` | `60` | Longest break between games you can pick |
 | `count_custom_games` | `false` | Count custom games toward the plan |
 | `count_practice_tool` | `false` | Count Practice Tool toward the plan |
