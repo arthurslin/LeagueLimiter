@@ -34,7 +34,7 @@ import tkinter as tk
 import urllib.error
 import urllib.request
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 FROZEN = getattr(sys, "frozen", False)  # running as the packaged LeagueLimiter.exe
 # Folder holding config.json (next to the .exe when packaged, else next to this script)

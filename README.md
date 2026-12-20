@@ -76,8 +76,8 @@ Every push and pull request runs the tests and builds the installer on GitHub Ac
 To publish a release, bump `__version__` in `limiter.pyw`, then push a matching tag:
 
 ```powershell
-git tag v1.1.0
-git push origin v1.1.0
+git tag v1.2.0
+git push origin v1.2.0
 ```
 
 The workflow then attaches `LeagueLimiter-Setup.exe` to a new GitHub Release, and the download link above always points to the newest one.
@@ -86,7 +86,7 @@ To build locally, you need PyInstaller and [Inno Setup 6](https://jrsoftware.org
 
 ```powershell
 pyinstaller --noconfirm --windowed --name LeagueLimiter --icon assets/icon.ico --add-data "assets/icon.ico;assets" limiter.pyw
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.0 installer\LeagueLimiter.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=1.2.0 installer\LeagueLimiter.iss
 ```
 
 To redraw the icon, run `python assets/make_icon.py`. This needs Pillow.
